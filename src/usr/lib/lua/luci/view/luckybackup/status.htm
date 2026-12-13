@@ -1,0 +1,29 @@
+<% local d=require "luci.dispatcher"; local j=require "luci.jsonc" %>
+<style>
+.lb-panel{border:1px solid #d6dee8;border-radius:10px;padding:18px;margin:18px 0;background:#f8fafc;color:#182638}.lb-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.lb-badge{display:inline-block;border-radius:20px;padding:3px 10px;background:#e2e8f0;color:#334155}.lb-note{color:#526174;font-size:13px;margin:10px 0}.lb-panel pre{max-height:230px;overflow:auto;white-space:pre-wrap;word-break:break-word;background:#fff;color:#243449;border:1px solid #d6dee8;padding:12px}.lb-message{font-weight:600;margin:12px 0} .lb-meta{font-size:13px;word-break:break-all}
+</style>
+<div class="lb-panel">
+ <div class="lb-row"><h3 style="margin:0">执行与状态</h3><span class="lb-badge" id="lb-state">读取中</span><span class="lb-note">v0.1.0-3 · 按需运行</span></div>
+ <p class="lb-note">先点击页面下方“保存并应用”，再测试。导出测试仅备份到本机内存盘；立即备份会按设置上传WebDAV。仅保留一份本地备份，重启即清除。</p>
+ <div class="lb-row">
+  <button class="cbi-button cbi-button-action" type="button" id="lb-test">测试 Lucky 导出</button>
+  <button class="cbi-button cbi-button-apply" type="button" id="lb-run">立即备份</button>
+  <button class="cbi-button" type="button" id="lb-refresh">刷新状态</button>
+  <button class="cbi-button" type="button" id="lb-download" disabled>下载最近备份</button>
+ </div>
+ <div id="lb-message" class="lb-message"></div><div id="lb-meta" class="lb-meta"></div>
+ <details><summary>执行日志</summary><pre id="lb-log">尚无日志</pre></details>
+ <p class="lb-note">安全说明：凭据仅由 root 读取；验证TLS证书；有任务锁、40秒请求超时和备份大小限制。第一版不提供远端清理及自动恢复。</p>
+</div>
+<script>
+(function(){
+ var base=<%=j.stringify(d.build_url("admin","services","luckybackup"))%>, token=<%=j.stringify(d.context.authtoken)%>;
+ var state=document.getElementById('lb-state'), message=document.getElementById('lb-message'), meta=document.getElementById('lb-meta');
+ var timer=null, tries=0;
+ function refresh(){fetch(base+'/status',{credentials:'same-origin',cache:'no-store'}).then(function(r){if(!r.ok)throw Error('登录失效或状态请求失败');return r.json()}).then(function(s){state.textContent=s.running?'执行中':(s.ok?'成功':(s.time?'未完成':'待配置'));message.textContent=s.message||'';meta.textContent=(s.time?'最近执行：'+s.time+'　':'')+(s.bytes?'文件：'+s.bytes+' 字节　':'')+(s.sha256?'SHA256：'+s.sha256:'');document.getElementById('lb-log').textContent=s.log||'尚无日志';document.getElementById('lb-download').disabled=!s.download;if(timer&&++tries>2&&!s.running){clearInterval(timer);timer=null}if(timer&&tries>45){clearInterval(timer);timer=null}}).catch(function(e){message.textContent=e.message})}
+ function run(mode){message.textContent='任务已提交…';fetch(base+'/'+mode,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'token='+encodeURIComponent(token)}).then(function(r){if(!r.ok)throw Error('提交失败，请刷新后重试');return r.json()}).then(function(s){message.textContent=s.error||s.message;tries=0;if(timer)clearInterval(timer);timer=setInterval(refresh,2000);setTimeout(refresh,500)}).catch(function(e){message.textContent=e.message})}
+ document.getElementById('lb-test').onclick=function(){run('test')};document.getElementById('lb-run').onclick=function(){run('run')};document.getElementById('lb-refresh').onclick=refresh;
+ document.getElementById('lb-download').onclick=function(){var f=document.createElement('form');f.method='POST';f.action=base+'/download';var i=document.createElement('input');i.type='hidden';i.name='token';i.value=token;f.appendChild(i);document.body.appendChild(f);f.submit();document.body.removeChild(f)};
+ refresh();
+})();
+</script>

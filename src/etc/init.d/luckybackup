@@ -1,0 +1,9 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-only
+START=99
+start() {
+ /usr/libexec/luckybackup cron
+}
+reload() {
+ /usr/libexec/luckybackup cron
+}

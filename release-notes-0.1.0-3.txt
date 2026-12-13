@@ -1,0 +1,42 @@
+Lucky 备份助手 0.1.0-3
+
+面向使用 Lua LuCI 的 OpenWrt/ImmortalWrt 固件的轻量级插件。无需 Python，无常驻后台进程；不包含 Lucky 核心。
+
+功能
+- LuCI 菜单：服务 → Lucky 备份助手。
+- 使用 OpenToken 导出 Lucky 原生 ZIP 配置备份，支持安全入口。
+- WebDAV Basic/Digest 上传；上传后下载回读并比较 SHA-256。
+- 支持 Cron 定时任务、执行日志、状态和下载最近备份。
+- 默认关闭 WebDAV 和定时任务；本机只保留 /tmp/luckybackup/latest.zip，重启后清除。
+
+安装
+1. 下载 luci-app-luckybackup_0.1.0-3_all.ipk 并上传到路由器 /tmp。
+2. 执行 opkg update，然后执行 opkg install /tmp/luci-app-luckybackup_0.1.0-3_all.ipk。
+3. 在“服务 → Lucky 备份助手”填写 Lucky 地址（含安全入口）及 OpenToken，保存并应用后测试导出。
+4. WebDAV 目标目录需预先创建。填写连接信息并启用上传，完成“立即备份”验证后再启用定时备份。
+
+依赖
+luci-base、lua、luci-lib-nixio、luci-lib-jsonc、libuci-lua、curl、openssl-util、unzip。
+虽然安装包架构为 all，仍要求上述 Lua LuCI 运行环境；未验证纯 ucode LuCI、apk 固件或全部新旧 OpenWrt 版本的兼容性。
+
+验证范围
+- 0.1.0-2 已在小米 AX3000T 的定制 OpenWrt 24.10.3 / Linux 6.6.108 / 旧 Lua LuCI 环境安装。
+- Lucky 2.27.2：用户提供的手动备份与插件备份均为 102,026 字节，内含 16 个 .lkcf 文件；逐项字节及 SHA-256 全部一致，ZIP 完整性校验均通过。
+- 隔离模拟服务已验证 JWT → ZIP 导出 → WebDAV PUT → GET → SHA-256。
+- 本次 0.1.0-3 仅移除私有默认安全入口并更新版本显示；IPK 文件内容与源码逐一核对通过，源码 ZIP 校验通过，未重新安装到用户路由器。
+- 未执行实际恢复测试；未据此宣称所有真实 WebDAV 服务均已验证。
+
+限制
+ZIP 下载上限 2 MiB、展开大小上限 16 MiB、最多 2000 条目；可用内存低于 8 MiB 时取消备份。每个网络请求最长 40 秒。有任务锁。不提供自动恢复、远端目录创建或远端历史文件清理。远端文件名目前固定含 lucky_2.27.2，其他 Lucky 版本尚未验证。
+
+许可与来源
+本独立实现按 GPL-3.0-only 发布，全文见 src/usr/share/luckybackup/COPYING，来源说明见同目录 NOTICE。
+工作流参考 KoWming/MoviePilot-Plugins 的 plugins.v3/luckyhelper；未打包 MoviePilot 运行时或其 Python 源码。
+上游 README 的 MIT 声明与根 LICENSE 的 GPLv3 文本不一致；本项目不替上游消除该矛盾或重新授权其代码。不包含 Lucky 核心、真实备份、OpenToken 或 WebDAV 凭据。
+
+本地构建
+在仓库根目录运行 python3 build.py，可生成 IPK 与源码 ZIP，无需交叉编译。路由器运行插件无需 Python。
+
+SHA-256
+7773f1390ec9dcfdf9c6c26eecbc6993d1e3f4b1078ece41c0f2253669d367a7  luci-app-luckybackup_0.1.0-3_all.ipk
+5d2d23b1bc3be6dc2f5f45bee00a5ee7e7b5d2b70324eff9d04a8524c5e1e488  luci-app-luckybackup_0.1.0-3_source.zip

@@ -1,0 +1,162 @@
+#!/usr/bin/lua
+-- SPDX-License-Identifier: GPL-3.0-only
+-- Independent OpenWrt implementation, inspired by KoWming's LuckyHelper workflow.
+local fs, n = require "nixio.fs", require "nixio"
+local json, uci = require "luci.jsonc", require("luci.model.uci").cursor()
+local root = "/tmp/luckybackup"
+n.umask("077")
+local function must(v, message) if not v then error(message, 0) end return v end
+local function quote(v) return "'" .. tostring(v):gsub("'", "'\\''") .. "'" end
+local function write(path, value)
+ local f = must(io.open(path, "wb"), "无法写入任务文件")
+ must(f:write(value), "任务文件写入失败"); f:close(); fs.chmod(path, "600")
+end
+local function read(path) return fs.readfile(path) or "" end
+local function exec(args, output)
+ local words = {}; for _, value in ipairs(args) do words[#words+1] = quote(value) end
+ return os.execute(table.concat(words, " ") .. " >" .. quote(output or "/dev/null") .. " 2>/dev/null") == 0
+end
+local function ensure()
+ local st = fs.lstat(root)
+ if not st then must(fs.mkdir(root, "700"), "无法创建工作目录"); st = fs.lstat(root) end
+ must(st and st.type == "dir" and st.uid == 0, "工作目录不安全"); fs.chmod(root, "700")
+end
+local function conf(key, default) return uci:get("luckybackup", "main", key) or default or "" end
+local function cleantext(s)
+ must(type(s)=="string" and not s:find("[%z\1-\31\127]"), "设置不能包含换行或控制字符")
+ return s
+end
+local function curlstr(s) return '"' .. cleantext(s):gsub("\\", "\\\\"):gsub('"', '\\"') .. '"' end
+local function cfgfile(name, entries)
+ local lines = {"silent", "show-error", "connect-timeout = 8", "max-time = 40", "max-filesize = 2097152", 'proto = "=http,https"'}
+ for _, entry in ipairs(entries) do lines[#lines+1] = entry[1] .. " = " .. curlstr(entry[2]) end
+ local path = root .. "/" .. name; write(path, table.concat(lines, "\n") .. "\n"); return path
+end
+local function curl(path, codepath)
+ local ok = exec({"/usr/bin/curl", "--config", path, "--write-out", "%{http_code}"}, codepath)
+ local code = tonumber(read(codepath)) or 0
+ must(ok, "网络请求失败或超时（HTTP " .. code .. "）；请检查地址、TLS证书和网络")
+ return code
+end
+local function b64(s) return n.bin.b64encode(s):gsub("=+$", ""):gsub("%+", "-"):gsub("/", "_") end
+local function sha(s)
+ write(root .. "/hash.in", s)
+ must(exec({"/usr/bin/openssl", "dgst", "-sha256", "-binary", root .. "/hash.in"}, root .. "/hash.out"), "SHA256计算失败")
+ return must(fs.readfile(root .. "/hash.out"), "无法读取SHA256")
+end
+local function xorbyte(a, b)
+ local r, bit = 0, 1
+ for _=1,8 do if a%2 ~= b%2 then r=r+bit end; a=math.floor(a/2);b=math.floor(b/2);bit=bit*2 end
+ return r
+end
+local function jwt(key)
+ if #key>64 then key=sha(key) end
+ key=key .. string.rep("\0",64-#key)
+ local inner, outer = {}, {}
+ for i=1,64 do inner[i]=string.char(xorbyte(key:byte(i),54));outer[i]=string.char(xorbyte(key:byte(i),92)) end
+ local now=os.time(); must(now>1700000000, "系统时间不正确，请先同步时间")
+ local text=b64('{"alg":"HS256","typ":"JWT"}') .. "." .. b64(json.stringify({iat=now,exp=now+300}))
+ return text .. "." .. b64(sha(table.concat(outer) .. sha(table.concat(inner) .. text)))
+end
+local function urlencode(s) return (s:gsub("[^%w%-_%.~]",function(c)return string.format("%%%02X",c:byte()) end)) end
+local function urlcheck(url)
+ cleantext(url)
+ must(#url<=1024 and url:match("^https?://[^/]+") and not url:find("[?#%s]") and not url:match("^https?://[^/]*@"), "地址须为HTTP/HTTPS，不能含账号、空格、查询参数或片段")
+ return url:gsub("/+$", "")
+end
+local function zipcheck(path)
+ local f=must(io.open(path,"rb"),"备份文件不存在");local header=f:read(4);f:close()
+ must(header=="PK\3\4", "Lucky未返回ZIP备份，请检查OpenToken和安全入口（不能把登录错误当作备份）")
+ local st=fs.stat(path); must(st and st.size>22 and st.size<=2097152,"备份超过2MiB限制")
+ -- Inspect the central directory before invoking unzip to bound expansion and work.
+ f=assert(io.open(path,"rb"));f:seek("set",math.max(0,st.size-65557));local tail=f:read("*a")
+ local ending
+ for i=#tail-21,1,-1 do if tail:sub(i,i+3)=="PK\5\6" then ending=i;break end end
+ must(ending,"ZIP目录无效")
+ local function uint(s,p,l) local v=0;for i=p+l-1,p,-1 do must(s:byte(i),"ZIP截断");v=v*256+s:byte(i) end;return v end
+ local count=uint(tail,ending+10,2);local offset=uint(tail,ending+16,4)
+ must(count>0 and count<=2000 and offset<st.size,"ZIP条目过多或目录异常")
+ f:seek("set",offset);local total=0
+ for _=1,count do
+  local h=f:read(46);must(h and #h==46 and h:sub(1,4)=="PK\1\2","ZIP条目异常")
+  total=total+uint(h,25,4);must(total<=16777216,"备份展开大小超过16MiB")
+  local name=must(f:read(uint(h,29,2)),"ZIP文件名缺失")
+  must(not name:find("[%z\1-\31]") and not name:match("^[/\\]") and not name:find("..",1,true),"ZIP文件名异常")
+  f:seek("cur",uint(h,31,2)+uint(h,33,2))
+ end
+ f:close()
+ must(exec({"/usr/bin/unzip","-t",path}),"ZIP完整性校验失败")
+ return st.size
+end
+local function status(value)
+ value.time=os.date("%Y-%m-%d %H:%M:%S")
+ write(root .. "/status.new",json.stringify(value));must(fs.rename(root .. "/status.new",root .. "/status.json"),"状态写入失败")
+end
+local function log(message)
+ local line=os.date("%Y-%m-%d %H:%M:%S") .. " " .. message .. "\n"
+ local old=read(root .. "/log");write(root .. "/log",old:sub(-12000) .. line)
+end
+local temporary={"hash.in","hash.out","export.curl","export.code","upload.curl","upload.code","verify.curl","verify.code","download.part","verify.part"}
+local function cleanup() for _,name in ipairs(temporary) do fs.unlink(root .. "/" .. name) end end
+local function backup(mode)
+ local host=urlcheck(conf("host","http://127.0.0.1:16601"))
+ local token=cleantext(conf("open_token")); must(#token>=8 and #token<=2048,"请先在Lucky设置中取得OpenToken，保存后再执行")
+ local mem=tonumber(read("/proc/meminfo"):match("MemAvailable:%s+(%d+)")) or 0
+ must(mem>=8192,"可用内存不足8MiB，已取消备份以保护路由器")
+ local path=cfgfile("export.curl",{{"url",host.."/api/configure?openToken="..urlencode(token)},{"header","Authorization: Bearer "..jwt(token)},{"output",root.."/download.part"}})
+ local code=curl(path,root.."/export.code"); must(code==200,"Lucky导出失败（HTTP "..code.."）")
+ local size=zipcheck(root.."/download.part")
+ local digest=sha(read(root.."/download.part")); local hex=n.bin.hexlify(digest)
+ must(fs.rename(root.."/download.part",root.."/latest.zip"),"无法保存备份")
+ local uploaded=false
+ if mode=="run" and conf("webdav_enabled")=="1" then
+  local base=urlcheck(conf("webdav_url"));local dir=cleantext(conf("webdav_dir","LuckyBackup")):gsub("^/+",""):gsub("/+$","")
+  must(#dir>0 and #dir<=200 and not dir:find("..",1,true) and not dir:find("[?#\\]"),"请设置独立的WebDAV目录")
+  local username=cleantext(conf("username"));local password=cleantext(conf("password"))
+  must(not username:find(":",1,true) and username~="" and password~="","WebDAV账号密码未填写或账号含冒号")
+  local parts={};for part in dir:gmatch("[^/]+") do parts[#parts+1]=urlencode(part) end
+  local directory=base.."/"..table.concat(parts,"/")
+  -- The user creates this dedicated directory; never list or delete remote files.
+  local filename="lucky_2.27.2_"..os.date("%Y%m%d%H%M%S").."_"..tostring(n.getpid())..".zip"
+  local remote=directory.."/"..filename
+  local auth={"user",username..":"..password}
+  local entries={{"url",remote},auth,{"upload-file",root.."/latest.zip"},{"output","/dev/null"}}
+  path=cfgfile("upload.curl",entries)
+  if conf("auth_mode","basic")=="digest" then write(path,read(path).."digest\n") end
+  code=curl(path,root.."/upload.code");must(code>=200 and code<300,"WebDAV上传失败（HTTP "..code.."），请先创建目标目录；本地备份仍可下载")
+  path=cfgfile("verify.curl",{{"url",remote},auth,{"output",root.."/verify.part"}})
+  if conf("auth_mode","basic")=="digest" then write(path,read(path).."digest\n") end
+  code=curl(path,root.."/verify.code");must(code==200 and sha(read(root.."/verify.part"))==digest,"WebDAV回读校验失败，本地备份仍保留")
+  uploaded=true
+ end
+ local message=uploaded and "备份已上传WebDAV，下载回读SHA256一致" or "Lucky原生ZIP备份成功，可下载；本次未上传WebDAV"
+ status({ok=true,running=false,message=message,bytes=size,sha256=hex,uploaded=uploaded,download=true});log(message)
+end
+local function cron_sync()
+ local existing=read("/etc/crontabs/root");local lines={}
+ for line in existing:gmatch("[^\n]+") do if not line:find("# luckybackup%-managed$") then lines[#lines+1]=line end end
+ if conf("enabled")=="1" then
+  must(conf("webdav_enabled")=="1","启用计划任务前请启用WebDAV并完成测试")
+  must(conf("open_token")~="" and conf("webdav_url")~="","计划任务配置不完整")
+  local expression=conf("cron","0 4 * * *"); local fields={}
+  for field in expression:gmatch("%S+") do must(field:match("^[%d%*/,%-%s]+$"),"Cron只允许数字、星号、斜杠、逗号、短横线");fields[#fields+1]=field end
+  must(#fields==5 and #expression<=100,"Cron必须包含5个字段")
+  lines[#lines+1]=expression.." /usr/libexec/luckybackup run >/dev/null 2>&1 # luckybackup-managed"
+ end
+ write("/etc/crontabs/root.luckybackup-new",table.concat(lines,"\n") .. (#lines>0 and "\n" or ""))
+ must(fs.rename("/etc/crontabs/root.luckybackup-new","/etc/crontabs/root"),"无法更新计划任务")
+ exec({"/etc/init.d/cron","reload"})
+end
+local operation=arg[1]
+ensure()
+if operation=="cron" then local ok,err=pcall(cron_sync);if not ok then io.stderr:write(tostring(err).."\n");os.exit(1) end;os.exit(0) end
+if operation=="selftest" then
+ local value=jwt("test-secret-value");print(value);os.exit(0)
+end
+must(operation=="test" or operation=="run","不支持的操作")
+local lock=must(n.open(root.."/lock","w","600"),"无法打开任务锁")
+if not lock:lock("tlock") then io.stderr:write("已有备份任务正在执行\n");os.exit(1) end
+cleanup();status({running=true,message="正在导出并校验，请稍候",ok=false});log("开始备份任务")
+local ok,err=pcall(backup,operation)
+if not ok then status({ok=false,running=false,message=tostring(err),download=fs.access(root.."/latest.zip") and true or false});log(tostring(err)) end
+cleanup();lock:close();os.exit(ok and 0 or 1)

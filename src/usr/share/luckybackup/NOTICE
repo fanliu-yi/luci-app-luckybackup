@@ -1,0 +1,14 @@
+Lucky Backup Assistant 0.1.0-3
+Copyright (C) 2026 Lucky Backup Assistant contributors
+SPDX-License-Identifier: GPL-3.0-only
+
+This is an independent lightweight Lua/OpenWrt implementation inspired by:
+https://github.com/KoWming/MoviePilot-Plugins/tree/main/plugins.v3/luckyhelper
+Upstream author: KoWming. No MoviePilot runtime or Python source is bundled.
+Upstream README declares MIT while its root LICENSE contains GPLv3.
+This implementation is distributed under GPL-3.0-only; it does not resolve or
+relicense the upstream repository. No endorsement by upstream is implied.
+
+Requires a running Lucky instance and a user-supplied OpenToken. Native Lucky
+ZIP export compatibility must be verified using the export test before enabling
+scheduled uploads. No Lucky binary is included.
